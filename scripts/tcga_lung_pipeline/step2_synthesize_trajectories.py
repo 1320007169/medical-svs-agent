@@ -46,8 +46,10 @@ STUDENT_SYSTEM_PROMPT = (
 TEACHER_INSTRUCTIONS = (
     " Make one action per turn. After <think>...</think>, either call a single function "
     "or emit <tool_call>{\"name\": \"openslide_crop\", \"arguments\": "
-    "{\"bbox_2d\": [200, 200, 250, 250], \"level\": 1}}</tool_call> with the actual box and "
-    "next level. Preserve the evidence text when using a native function. A grid and "
+    "{\"bbox_2d\": [200, 200, 250, 250], \"level\": 1}}</tool_call> (with the actual box and "
+    "next finer level) or <tool_call>{\"name\": \"return_level\", \"arguments\": "
+    "{\"level\": 2}}</tool_call> (with the preceding coarser level). Preserve the evidence text "
+    "when using a native function. A grid and "
     "optional numbered candidate boxes help locate regions on the overview. Candidate boxes "
     "can cover informative or uninformative tissue. Keep all <think> text self-contained "
     "and free of references to the grid, candidates, numbering or any reference diagnosis "
@@ -486,11 +488,14 @@ def synthesize_trajectories(
     max_crop_side: int = 2048,
     workers: int = 4,
     tool_mode: str = "auto",
+    limit: int | None = None,
     opener: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Synthesize train trajectories, leaving existing completed cases in place."""
     if max_attempts < 1 or max_turns < 2 or workers < 1 or max_crop_side < 64:
         raise ValueError("Require at least one attempt, two turns, one worker and a 64 px crop limit.")
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be positive when provided.")
     if tool_mode not in {"auto", "text", "native"}:
         raise ValueError("tool_mode must be 'auto', 'text', or 'native'.")
     rows = json.loads(manifest_path.read_text(encoding="utf-8"))["slides"]
@@ -510,6 +515,8 @@ def synthesize_trajectories(
         slide for slide in slides
         if not (trajectories_dir / slide["slide_id"] / TRAJECTORY_FILE).is_file()
     ]
+    if limit is not None:
+        pending = pending[:limit]
     if pending and opener is None:
         from openslide import OpenSlide
 
@@ -620,6 +627,7 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=10, help="Teacher turns per attempt")
     parser.add_argument("--max-crop-side", type=int, default=2048, help="Maximum crop image side in px")
     parser.add_argument("--workers", type=int, default=4, help="Concurrent slide workers")
+    parser.add_argument("--limit", type=int, help="Optional cap on pending train slides to synthesize (e.g., 10 for smoke test)")
     parser.add_argument("--retries", type=int, default=3, help="OpenAI SDK exponential-backoff retries")
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-request HTTP timeout in seconds")
     parser.add_argument(
@@ -656,7 +664,7 @@ def main() -> None:
             anchors_path=args.anchors, reference_reports_path=args.reference_reports,
             enable_reference_fallback=args.enable_reference_fallback, max_attempts=args.max_attempts,
             max_turns=args.max_turns, max_crop_side=args.max_crop_side, workers=args.workers,
-            tool_mode=args.tool_mode,
+            tool_mode=args.tool_mode, limit=args.limit,
         )
     print(json.dumps({key: value for key, value in report.items() if key != "slides"}, indent=2))
 
