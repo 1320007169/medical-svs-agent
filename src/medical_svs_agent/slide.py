@@ -46,10 +46,11 @@ def load_manifest(path: str | Path) -> dict[str, Path]:
 def read_slide_overview(
     slide_path: str | Path,
     *,
-    level: int = 4,
+    level: int | None = 4,
+    max_side: int | None = None,
     opener: Callable[[str], Any] | None = None,
 ) -> tuple[dict[str, Any], Image.Image]:
-    """Read the entire slide at a fixed pyramid level."""
+    """Read a fixed pyramid level, or a bounded coarsest overview with level=None."""
     path = Path(slide_path).expanduser().resolve()
     if not path.is_file():
         raise SlideError(f"slide does not exist: {path}")
@@ -59,23 +60,60 @@ def read_slide_overview(
         opener = openslide.OpenSlide
     slide = opener(str(path))
     try:
-        level_count = int(slide.level_count)
-        if level < 0 or level >= level_count:
-            raise SlideError(f"overview level must be between 0 and {level_count - 1}")
-        slide_dimensions = list(map(int, slide.dimensions))
-        level_dimensions = list(map(int, slide.level_dimensions[level]))
-        downsample = float(slide.level_downsamples[level])
-        image = slide.read_region((0, 0), level, tuple(level_dimensions)).convert("RGB")
-        return {
-            "level": level,
-            "level_downsample": downsample,
-            "level_dimensions": level_dimensions,
-            "slide_dimensions": slide_dimensions,
-        }, image
+        return render_slide_overview(slide, level=level, max_side=max_side)
     finally:
         close = getattr(slide, "close", None)
         if close is not None:
             close()
+
+
+def render_slide_overview(
+    slide: Any, *, level: int | None = None, max_side: int | None = None
+) -> tuple[dict[str, Any], Image.Image]:
+    """Render an overview from an already open slide."""
+    level_count = int(slide.level_count)
+    if level is None:
+        level = level_count - 1
+        if max_side is None:
+            max_side = 1536
+    if level < 0 or level >= level_count:
+        raise SlideError(f"overview level must be between 0 and {level_count - 1}")
+    if max_side is not None and max_side < 1:
+        raise SlideError("overview max_side must be positive")
+
+    width, height = map(int, slide.level_dimensions[level])
+    downsample = float(slide.level_downsamples[level])
+    if max_side is None or max(width, height) <= max_side:
+        region = slide.read_region((0, 0), level, (width, height))
+        if max_side is not None and region.mode == "RGBA":
+            image = Image.new("RGB", region.size, "white")
+            image.paste(region, mask=region.getchannel("A"))
+        else:
+            image = region.convert("RGB")
+    else:
+        scale = max_side / max(width, height)
+        image = Image.new("RGB", (max(1, round(width * scale)), max(1, round(height * scale))), "white")
+        # Bound each native read even when the coarsest pyramid level is very large.
+        for y in range(0, height, 2048):
+            bottom = min(height, y + 2048)
+            top_px, bottom_px = round(y * image.height / height), round(bottom * image.height / height)
+            if top_px == bottom_px:
+                continue
+            for x in range(0, width, 2048):
+                right = min(width, x + 2048)
+                left_px, right_px = round(x * image.width / width), round(right * image.width / width)
+                if left_px == right_px:
+                    continue
+                tile = slide.read_region(
+                    (round(x * downsample), round(y * downsample)), level, (right - x, bottom - y)
+                ).resize((right_px - left_px, bottom_px - top_px), Image.Resampling.LANCZOS)
+                image.paste(tile, (left_px, top_px), tile.getchannel("A") if tile.mode == "RGBA" else None)
+    return {
+        "level": level,
+        "level_downsample": downsample,
+        "level_dimensions": [width, height],
+        "slide_dimensions": list(map(int, slide.dimensions)),
+    }, image
 
 
 class OpenSlideCropService:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 from pathlib import Path
 from typing import Any, Iterable
@@ -93,22 +94,33 @@ def build_sft(
             slide_id = str(row["slide_id"])
             messages = list(row.get("messages") or [])
             validate_messages(messages)
-            overview = ensure_overview(row, media_dir, thumbnail_side=thumbnail_side)
             if messages[0].get("role") == "system":
                 system = str(messages.pop(0).get("content") or SYSTEM_PROMPT)
             else:
-                system = SYSTEM_PROMPT
+                system = str(row.get("system") or SYSTEM_PROMPT)
             if messages and messages[0].get("role") == "user":
                 content = str(messages[0].get("content") or "")
                 if "<image>" not in content:
                     messages[0] = {**messages[0], "content": "<image>\n" + content}
+            if "images" in row:
+                images = [
+                    str((source.parent / Path(path).expanduser()).resolve()) for path in row["images"]
+                ]
+                image_tokens = sum(str(message.get("content") or "").count("<image>") for message in messages)
+                if len(images) != image_tokens:
+                    raise ValueError(f"image token count does not match image paths for {slide_id}")
+                for image_path in images:
+                    if not Path(image_path).is_file():
+                        raise FileNotFoundError(f"image does not exist: {image_path}")
+            else:
+                images = [str(ensure_overview(row, media_dir, thumbnail_side=thumbnail_side))]
             converted = {
                 "uid": str(row.get("uid") or slide_id),
                 "slide_id": slide_id,
                 "system": system,
                 "messages": messages,
-                "images": [str(overview)],
-                "tools": tool_schemas(),
+                "images": images,
+                "tools": row.get("tools", tool_schemas()),
             }
             handle.write(json.dumps(converted, ensure_ascii=False) + "\n")
             manifest[slide_id] = str(Path(str(row["slide_path"])).expanduser().resolve())
@@ -179,16 +191,33 @@ def build_rl(
     rows = list(read_jsonl(source))
     if len(rows) < 2:
         raise ValueError("RL conversion requires at least two samples")
+    val_count = max(1, round(len(rows) * val_fraction))
+    split_index = len(rows) - min(val_count, len(rows) - 1)
+    if any(row.get("patient_id") for row in rows):
+        by_patient: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in rows:
+            patient_id = row.get("patient_id")
+            key = ("patient", str(patient_id)) if patient_id else ("slide", str(row["slide_id"]))
+            by_patient.setdefault(key, []).append(row)
+        if len(by_patient) < 2:
+            raise ValueError("RL conversion requires at least two patient groups")
+        groups = list(by_patient.values())
+        random.Random(42).shuffle(groups)
+        rows = []
+        boundaries = []
+        for group in groups:
+            boundaries.append(len(rows))
+            rows.extend(group)
+        split_index = min(boundaries[1:], key=lambda boundary: abs(boundary - split_index))
+
     converted = [
         _rl_row(row, ensure_overview(row, media_dir, thumbnail_side=thumbnail_side))
         for row in rows
     ]
-    val_count = max(1, round(len(converted) * val_fraction))
-    val_count = min(val_count, len(converted) - 1)
     output_dir.mkdir(parents=True, exist_ok=True)
     train_path, val_path = output_dir / "train.parquet", output_dir / "val.parquet"
-    Dataset.from_list(converted[:-val_count]).to_parquet(str(train_path))
-    Dataset.from_list(converted[-val_count:]).to_parquet(str(val_path))
+    Dataset.from_list(converted[:split_index]).to_parquet(str(train_path))
+    Dataset.from_list(converted[split_index:]).to_parquet(str(val_path))
     manifest = {
         str(row["slide_id"]): str(Path(str(row["slide_path"])).expanduser().resolve())
         for row in rows
@@ -196,8 +225,8 @@ def build_rl(
     manifest_path = output_dir / "slides.json"
     manifest_path.write_text(json.dumps({"slides": manifest}, indent=2), encoding="utf-8")
     return {
-        "train_samples": len(converted) - val_count,
-        "val_samples": val_count,
+        "train_samples": split_index,
+        "val_samples": len(converted) - split_index,
         "train": str(train_path),
         "val": str(val_path),
         "slide_manifest": str(manifest_path),
