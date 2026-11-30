@@ -71,6 +71,7 @@ def _check_trajectory(
     min_anchor_iou: float,
     metrics: dict[str, Any],
     *,
+    min_tissue_ratio: float = 0.25,
     task: TrajectoryTask = TCGA_TASK,
 ) -> dict[str, Any]:
     trajectory = json.loads(trajectory_path.read_text(encoding="utf-8"))
@@ -166,7 +167,7 @@ def _check_trajectory(
                 metrics["reasons"].append("repeated_crop")
             previous_crop = (level, bbox)
             tissue_ratio = _tissue_ratio(mask, bbox, width, height)
-            if tissue_ratio < 0.25:
+            if tissue_ratio < min_tissue_ratio:
                 metrics["reasons"].append("low_tissue")
             effective_mag = magnifications[level]
             if level in (0, 1):
@@ -275,6 +276,7 @@ def qc_and_export(
     *,
     anchors: Path | None = None,
     min_anchor_iou: float = 0.01,
+    min_tissue_ratio: float = 0.25,
     blind_filter_results: Path | None = None,
     rl_all_train: bool = False,
     task: TrajectoryTask = TCGA_TASK,
@@ -282,6 +284,8 @@ def qc_and_export(
     """Apply the four QC gates and write training rows and a review report."""
     if not 0 <= min_anchor_iou <= 1:
         raise ValueError("min_anchor_iou must be between 0 and 1")
+    if not 0 <= min_tissue_ratio <= 1:
+        raise ValueError("min_tissue_ratio must be between 0 and 1")
     slides = json.loads(manifest.read_text(encoding="utf-8"))["slides"]
     anchor_rows = json.loads(anchors.read_text(encoding="utf-8"))["slides"] if anchors else {}
     blind = _blind_predictions(blind_filter_results) if blind_filter_results else {}
@@ -315,7 +319,10 @@ def qc_and_export(
             if anchors:
                 boxes = [anchor["level0_bbox"] for anchor in anchor_rows.get(slide_id, {}).get("tumor_anchors", [])]
             try:
-                row = _check_trajectory(slide, trajectory_path, boxes, min_anchor_iou, metrics, task=task)
+                row = _check_trajectory(
+                    slide, trajectory_path, boxes, min_anchor_iou, metrics,
+                    min_tissue_ratio=min_tissue_ratio, task=task,
+                )
             except (KeyError, TypeError, ValueError, OSError) as error:
                 metrics["reasons"].append("invalid_trajectory")
                 metrics["detail"] = str(error)
@@ -393,6 +400,7 @@ def main() -> None:
     parser.add_argument("--output-dir", required=True, type=Path, help="Directory for SFT, RL and QC outputs")
     parser.add_argument("--anchors", type=Path, help="Optional Step 1 roi_anchors.json for spatial QC")
     parser.add_argument("--min-anchor-iou", default=0.01, type=float, help="Minimum high-power crop to tumor-anchor IoU (default: 0.01)")
+    parser.add_argument("--min-tissue-ratio", default=0.25, type=float, help="Minimum foreground tissue fraction per crop (default: 0.25)")
     parser.add_argument("--blind-filter-results", type=Path, help="JSON slide-to-prediction map or JSONL with slide_id and prediction")
     parser.add_argument("--rl-all-train", action="store_true", help="Include SFT slides in the RL export")
     args = parser.parse_args()

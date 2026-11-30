@@ -25,6 +25,7 @@ else:
 
 
 LABEL_IDS = {"LUAD": 1, "LUSC": 2, "SCLC": 3, "NSCLC_NOS": 4, "OTHERS": 5}
+MIN_OVERVIEW_MAG = 1.24
 DEFAULT_MANIFEST = Path("outputs/rose_five_class_annotation/annotation_manifest_242.json")
 SYSTEM_PROMPT = (
     "Review a ROSE whole-slide cytology specimen. At low power locate cell-rich fields. "
@@ -70,10 +71,11 @@ def prepare_rose_manifest(
     *,
     workers: int = 4,
     overview_side: int = 1536,
+    min_overview_mag: float = MIN_OVERVIEW_MAG,
     opener: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
-    if workers < 1 or overview_side < 1:
-        raise ValueError("workers and overview_side must be positive")
+    if workers < 1 or overview_side < 1 or min_overview_mag <= 0:
+        raise ValueError("workers, overview_side and min_overview_mag must be positive")
     if opener is None:
         from openslide import OpenSlide
 
@@ -103,7 +105,7 @@ def prepare_rose_manifest(
             continue
         levels = [
             level for level, magnification in enumerate(row.get("level_magnifications") or [])
-            if level >= 2 and magnification >= 1.25
+            if level >= 2 and magnification >= min_overview_mag
         ]
         if not levels:
             excluded[slide_id] = "no_eligible_overview_level"
@@ -114,6 +116,7 @@ def prepare_rose_manifest(
 
     input_spec = {
         "labels_path": str(labels_path), "overview_side": overview_side,
+        "min_overview_mag": min_overview_mag,
         "slides": [
             [row["slide_id"], row["slide_path"], row["split"], row["label"], level, row.get("patient_id")]
             for row, level in eligible
@@ -128,11 +131,17 @@ def prepare_rose_manifest(
 
     def cache_slide(item: tuple[dict[str, Any], int]) -> dict[str, Any]:
         row, level = item
-        slide_path = (labels_path.parent / row["slide_path"]).resolve()
+        raw_path = Path(row["slide_path"]).expanduser()
+        if raw_path.is_absolute():
+            slide_path = raw_path.resolve()
+        elif (labels_path.parent / raw_path).is_file():
+            slide_path = (labels_path.parent / raw_path).resolve()
+        else:
+            slide_path = raw_path.resolve()
         metadata = _cache_slide(
             slide_path, output_dir / "slides" / row["slide_id"], overview_side, opener, overview_level=level,
         )
-        if metadata["level_magnifications"][level] < 1.25:
+        if metadata["level_magnifications"][level] < min_overview_mag:
             raise ValueError(f"Current SVS metadata disagrees with label manifest for {row['slide_id']}")
         return {
             **{name: row[name] for name in ("slide_id", "split", "label", "global_label")},
@@ -155,6 +164,10 @@ def run_rose_synthesis(
     model: str,
     workers: int = 4,
     limit: int | None = None,
+    max_turns: int = 12,
+    max_attempts: int = 3,
+    enable_reference_fallback: bool = False,
+    min_tissue_ratio: float = 0.05,
     opener: Callable[[str], Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     manifest = output_dir / "manifest.json"
@@ -162,22 +175,16 @@ def run_rose_synthesis(
     rows = json.loads(manifest.read_text(encoding="utf-8"))
     if rows.get("dataset") != "ROSE":
         raise ValueError("Expected a prepared ROSE manifest")
-    resumed = sum(
-        row["split"] == "train"
-        and (synthesis_dir / "trajectories" / row["slide_id"] / TRAJECTORY_FILE).is_file()
-        for row in rows["slides"]
-    )
     synthesis = synthesize_trajectories(
         manifest, synthesis_dir, client=client, model=model, workers=workers, limit=limit,
+        max_turns=max_turns, max_attempts=max_attempts,
+        enable_reference_fallback=enable_reference_fallback,
         opener=opener, tool_mode="text", task=ROSE_TASK,
     )
-    synthesis["resumed"] = resumed
-    synthesis["not_attempted"] = synthesis["eligible"] - resumed - len(synthesis["slides"])
-    summary_path = synthesis_dir / "synthesis_summary.json"
-    temporary = summary_path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(synthesis, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(summary_path)
-    qc = qc_and_export(manifest, synthesis_dir, output_dir / "export", task=ROSE_TASK)
+    qc = qc_and_export(
+        manifest, synthesis_dir, output_dir / "export",
+        min_tissue_ratio=min_tissue_ratio, task=ROSE_TASK,
+    )
     return synthesis, qc
 
 
@@ -188,15 +195,23 @@ def main() -> None:
     parser.add_argument("--prepare-only", action="store_true", help="Cache overviews and write the manifest")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--limit", type=int, help="Maximum pending training slides to send to the teacher")
+    parser.add_argument("--max-turns", type=int, default=12, help="Teacher turns per attempt (default: 12 for 5-7 level ROSE pyramids)")
+    parser.add_argument("--max-attempts", type=int, default=3, help="Autonomous attempts per slide")
+    parser.add_argument("--min-overview-mag", type=float, default=MIN_OVERVIEW_MAG, help="Minimum native overview magnification (default: 1.24)")
+    parser.add_argument("--min-tissue-ratio", type=float, default=0.05, help="Minimum foreground tissue fraction for ROSE cytology crops (default: 0.05)")
+    parser.add_argument("--enable-reference-fallback", action="store_true", help="Allow a final reference-guided attempt after autonomous failures")
     parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "gpt-6-astra"))
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"))
+    parser.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY"))
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args.output_dir = args.output_dir.resolve()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir / ".rose.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        manifest = prepare_rose_manifest(args.labels, args.output_dir, workers=args.workers)
+        manifest = prepare_rose_manifest(
+            args.labels, args.output_dir, workers=args.workers, min_overview_mag=args.min_overview_mag,
+        )
         result = {
             "manifest": str(args.output_dir / "manifest.json"),
             "splits": dict(Counter(row["split"] for row in manifest["slides"])),
@@ -205,9 +220,12 @@ def main() -> None:
         if not args.prepare_only:
             from openai import OpenAI
 
-            with OpenAI(base_url=args.base_url, max_retries=3, timeout=120) as client:
+            with OpenAI(base_url=args.base_url, api_key=args.api_key, max_retries=3, timeout=120) as client:
                 synthesis, qc = run_rose_synthesis(
                     args.output_dir, client=client, model=args.model, workers=args.workers, limit=args.limit,
+                    max_turns=args.max_turns, max_attempts=args.max_attempts,
+                    enable_reference_fallback=args.enable_reference_fallback,
+                    min_tissue_ratio=args.min_tissue_ratio,
                 )
             result["synthesis"] = {key: value for key, value in synthesis.items() if key != "slides"}
             result["qc"] = {key: qc[key] for key in ("passed", "rejected", "rl_samples")}

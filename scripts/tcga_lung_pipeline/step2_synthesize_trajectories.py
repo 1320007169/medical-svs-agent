@@ -538,12 +538,13 @@ def synthesize_trajectories(
         raise ValueError("Manifest must have unique slide IDs that are valid directory names.")
     trajectories_dir = output_dir / "trajectories"
     trajectories_dir.mkdir(parents=True, exist_ok=True)
-    pending = [
+    all_pending = [
         slide for slide in slides
         if not (trajectories_dir / slide["slide_id"] / TRAJECTORY_FILE).is_file()
     ]
-    if limit is not None:
-        pending = pending[:limit]
+    resumed_count = len(slides) - len(all_pending)
+    pending = all_pending[:limit] if limit is not None else all_pending
+    not_attempted_count = len(all_pending) - len(pending)
     if pending and opener is None:
         from openslide import OpenSlide
 
@@ -629,12 +630,16 @@ def synthesize_trajectories(
     completed = sum(result["status"] == "completed" for result in results)
     report = {
         "eligible": len(slides),
-        "resumed": len(slides) - len(pending),
+        "resumed": resumed_count,
+        "not_attempted": not_attempted_count,
         "completed": completed,
         "failed": len(results) - completed,
         "slides": results,
     }
-    (output_dir / "synthesis_summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    summary_path = output_dir / "synthesis_summary.json"
+    temporary = summary_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(summary_path)
     return report
 
 

@@ -477,3 +477,105 @@ def test_otsu_mask_ignores_black_scanner_border(pipeline):
     assert mask.getpixel((5, 50)) == 0
     assert mask.getpixel((50, 50)) == 255
     assert mask.getpixel((90, 50)) == 0
+
+
+def test_boundary_1p24_threshold_limit_counts_and_sparse_cytology_tissue_ratio(tmp_path, pipeline):
+    from scripts.rose_trajectory_pipeline import LABEL_IDS, prepare_rose_manifest
+
+    # 1) 1.2493x boundary slide (20 / 16.009) is retained under 1.24 threshold, while 0.625x is excluded.
+    source = tmp_path / "rose_slides"
+    ok_slide = _slide(source, "boundary_ok")
+    low_slide = _slide(source, "too_coarse")
+    downsamples_by_name = {
+        ok_slide.name: (1.0, 4.0, 16.009),
+        low_slide.name: (1.0, 4.0, 32.0),
+    }
+
+    class FloatDownsampleSlide(FakeTCGASlide):
+        def __init__(self, ds):
+            self.level_downsamples = ds
+            self.level_count = len(ds)
+            self.level_dimensions = tuple(
+                tuple(max(1, int(round(size / d))) for size in self.dimensions) for d in ds
+            )
+            self.properties = {
+                "openslide.objective-power": "20",
+                "openslide.mpp-x": "0.5",
+                "openslide.mpp-y": "0.5",
+            }
+            self.reads = []
+            self.closed = False
+
+        def read_region(self, location, level, size):
+            self.reads.append((location, level, size))
+            image = Image.new("RGBA", size, (255, 255, 255, 255))
+            # Sparse tissue (~12% width) to simulate cytology smear.
+            w = max(1, int(size[0] * 0.12))
+            ImageDraw.Draw(image).rectangle((0, 0, w - 1, size[1] - 1), fill="#773164")
+            return image
+
+    opener = lambda path: FloatDownsampleSlide(downsamples_by_name[Path(path).name])
+    labels = tmp_path / "rose_labels.json"
+    labels.write_text(json.dumps({
+        "dataset": "ROSE",
+        "slides": [
+            {
+                "slide_id": "boundary_ok",
+                "slide_path": str(ok_slide),
+                "split": "train",
+                "label": "LUAD",
+                "global_label": LABEL_IDS["LUAD"],
+                "level_magnifications": [20.0 / d for d in downsamples_by_name[ok_slide.name]],
+            },
+            {
+                "slide_id": "too_coarse",
+                "slide_path": str(low_slide),
+                "split": "train",
+                "label": "LUSC",
+                "global_label": LABEL_IDS["LUSC"],
+                "level_magnifications": [20.0 / d for d in downsamples_by_name[low_slide.name]],
+            },
+        ],
+    }), encoding="utf-8")
+    rose_work = tmp_path / "rose_work"
+    rose_manifest = prepare_rose_manifest(labels, rose_work, opener=opener)
+    assert [row["slide_id"] for row in rose_manifest["slides"]] == ["boundary_ok"]
+    assert rose_manifest["excluded"] == {"too_coarse": "no_eligible_overview_level"}
+
+    # 2) step2 with limit=1 reports resumed=0 and not_attempted=1 accurately.
+    tcga_src = tmp_path / "tcga"
+    _slide(tcga_src, "TCGA-AA-0001-01Z-00-DX1", "LUAD")
+    _slide(tcga_src, "TCGA-AA-0002-01Z-00-DX1", "LUSC")
+    tcga_opener = lambda _: FakeTCGASlide((1, 4), 20)
+    tcga_cache = tmp_path / "tcga_cache"
+    pipeline.prepare(tcga_src, tcga_cache, val_fraction=0, test_fraction=0, opener=tcga_opener)
+    client, _ = _client([
+        _call("Inspect suspicious region.", "openslide_crop", 0, [820, 100, 920, 200]),
+        _answer("LUAD"),
+    ])
+    tcga_run = tmp_path / "tcga_run"
+    summary = pipeline.synthesize(
+        tcga_cache / "manifest.json", tcga_run, client=client, model="teacher",
+        opener=tcga_opener, max_attempts=1, workers=1, limit=1, tool_mode="text",
+    )
+    assert summary["eligible"] == 2
+    assert summary["resumed"] == 0
+    assert summary["not_attempted"] == 1
+    assert summary["completed"] == 1
+
+    # 3) Crop at [820..920] covers ~30% tissue (820..850 out of 820..920 = 30%),
+    # while a crop at [840..940] covers ~10% tissue -> rejected at 0.25, passed at 0.05.
+    client2, _ = _client([
+        _call("Inspect sparse cluster.", "openslide_crop", 0, [840, 100, 940, 200]),
+        _answer("LUAD"),
+    ])
+    sparse_run = tmp_path / "sparse_run"
+    pipeline.synthesize(
+        tcga_cache / "manifest.json", sparse_run, client=client2, model="teacher",
+        opener=tcga_opener, max_attempts=1, workers=1, limit=1, tool_mode="text",
+    )
+    strict_qc = pipeline.qc(tcga_cache / "manifest.json", sparse_run, tmp_path / "qc_strict", min_tissue_ratio=0.25)
+    loose_qc = pipeline.qc(tcga_cache / "manifest.json", sparse_run, tmp_path / "qc_loose", min_tissue_ratio=0.05)
+    assert strict_qc["passed"] == 0
+    assert strict_qc["slides"]["TCGA-AA-0001-01Z-00-DX1"]["reasons"] == ["low_tissue"]
+    assert loose_qc["passed"] == 1

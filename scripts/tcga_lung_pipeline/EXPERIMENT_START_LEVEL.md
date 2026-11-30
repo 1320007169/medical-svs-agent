@@ -4,9 +4,9 @@
 
 - 数据来自 `/data5/gx/TCGA_lung`。仅纳入 `.svs` 文件，以 `tcga_lung_svs_labels.csv` 的 `binary_label=tumor` 和 `malignant_subtype` 确定恶性样本及 LUAD / LUSC 亚型。纳入原发与复发肿瘤，未启用 `--dx-only`。
 - 先用 OpenSlide 保留 `level_count >= 3` 的切片。逐层以扫描物镜倍率除以 `level_downsamples[level]` 计算原生倍率。缺失物镜倍率时沿用 Step 0 的 MPP 回退规则。本批候选切片均有 20× 或 40× 的物镜倍率。
-- 起始层同时满足原生倍率 `>= 1.25` 和 `level >= 2`。符合条件时选编号最大的一层，使轨迹从最粗的合格视野起步。Level 2 包含 Level 2、1、0 三个可用层，可以执行 `2 → 1 → 0` 两次逐级放大。若按 `level > 2` 执行，则本批只有一张切片符合。
-- 倍率阈值使用 OpenSlide 返回的下采样系数直接计算。195 张边界切片的 Level 2 原生倍率介于 1.249286× 和 1.249985×，因此未纳入。
-- Step 0 从标签表的 `overview_level` 指定层生成概览图、坐标网格和组织掩码，概览长边上限为 1536 像素。低于 1.25× 的 `overview_effective_mag` 可由概览缩放造成，筛选使用缩放前的原生层倍率。Step 2 的提示列出起始层及更细的层，裁图工具每次只能放大一级。
+- 起始层同时满足原生倍率 `>= 1.24` 和 `level >= 2`（放宽 `0.01×` 容差以避免 OpenSlide 下采样浮点取整误杀名义 `1.25×` 的切片）。符合条件时选编号最大的一层，使轨迹从最粗的合格视野起步。Level 2 包含 Level 2、1、0 三个可用层，可以执行 `2 → 1 → 0` 两次逐级放大。若按 `level > 2` 执行，则本批只有一张切片符合。
+- 此前严格使用 `>= 1.25` 时，有 195 张边界切片因 OpenSlide 下采样系数微小浮点偏差导致 Level 2 原生倍率介于 `1.249286×` 和 `1.249985×` 而被误过滤；改为 `>= 1.24` 后可完整回收这 195 张切片（需在服务器上重跑下方筛选脚本与 Step 0 更新 manifest）。
+- Step 0 从标签表的 `overview_level` 指定层生成概览图、坐标网格和组织掩码，概览长边上限为 1536 像素。低于 1.24× 的 `overview_effective_mag` 可由概览缩放造成，筛选使用缩放前的原生层倍率。Step 2 的提示列出起始层及更细的层，裁图工具每次只能放大一级。
 - Step 0 按患者分层划分，随机种子为 42，验证集和测试集各按 10% 的患者比例划分。Step 2 使用其中的训练切片。
 
 ## 数据统计
@@ -57,7 +57,7 @@ def select(row):
         base_mag = objective or 10 / (mpp_x or mpp_y or 0.25)
         for level in range(slide.level_count - 1, 1, -1):
             magnification = base_mag / slide.level_downsamples[level]
-            if magnification >= 1.25:
+            if magnification >= 1.24:
                 return {
                     "slide_path": str(path),
                     "label": row["malignant_subtype"],
@@ -69,7 +69,7 @@ def select(row):
 with ThreadPoolExecutor(max_workers=8) as executor:
     selected = [row for row in executor.map(select, tumor_rows) if row is not None]
 fields = ["slide_path", "label", "overview_level", "level_count", "overview_magnification"]
-with (output / "priority_labels_start_mag_ge1p25.csv").open("w", encoding="utf-8", newline="") as handle:
+with (output / "priority_labels_start_mag_ge1p24.csv").open("w", encoding="utf-8", newline="") as handle:
     writer = csv.DictWriter(handle, fieldnames=fields)
     writer.writeheader()
     writer.writerows(selected)
@@ -77,8 +77,8 @@ PY
 
 python scripts/tcga_lung_pipeline/step0_prepare_manifest.py \
     --input-dir "$TCGA_SLIDES" \
-    --labels "$TCGA_RUN/priority_labels_start_mag_ge1p25.csv" \
-    --output-dir "$TCGA_RUN/manifest_start_mag_ge1p25" \
+    --labels "$TCGA_RUN/priority_labels_start_mag_ge1p24.csv" \
+    --output-dir "$TCGA_RUN/manifest_start_mag_ge1p24" \
     --overview-side 1536 --seed 42 --val-fraction 0.1 --test-fraction 0.1 --workers 12
 ```
 
