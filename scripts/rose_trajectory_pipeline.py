@@ -29,9 +29,17 @@ MIN_OVERVIEW_MAG = 1.24
 DEFAULT_MANIFEST = Path("outputs/rose_five_class_annotation/annotation_manifest_242.json")
 SYSTEM_PROMPT = (
     "Review a ROSE whole-slide cytology specimen. At low power locate cell-rich fields. "
-    "Use higher-power fields to examine cell groups and cellular detail. Report only what you can "
-    "see at the available magnification. Use NSCLC_NOS when the evidence supports non-small-cell "
-    "carcinoma and leaves its subtype unresolved. "
+    "Use higher-power fields to examine cell groups and cellular detail, zooming down to the "
+    "finest available level when needed to assess nuclear and cytoplasmic morphology. "
+    "Report only what you can see at the available magnification. "
+    "Follow the diagnostic hierarchy: first separate small-cell carcinoma (SCLC), non-small-cell "
+    "carcinoma (NSCLC), and other malignancy (OTHERS); within NSCLC, actively distinguish "
+    "adenocarcinoma (LUAD) from squamous cell carcinoma (LUSC) based on high-power cytomorphology. "
+    "Commit to LUAD or LUSC whenever glandular or squamous features are favored—do not default to "
+    "NSCLC_NOS merely for lack of immunohistochemistry or mild uncertainty. Reserve NSCLC_NOS "
+    "strictly as a last resort for truly poorly differentiated NSCLC that shows neither glandular "
+    "nor squamous differentiation even after inspecting well-preserved high-power cellular fields "
+    "(use return_level to inspect another cellular area if the current field is non-diagnostic). "
     "Before each action, write brief English evidence and your next action in <think>...</think>. "
     "Use openslide_crop to move exactly one level finer, with global coordinates from 0 to 1000 "
     "and the new box contained in the current view. Use return_level to restore the previous "
@@ -47,10 +55,14 @@ def build_rose_prompt(slide: dict[str, Any]) -> str:
         for level in range(slide["overview_level"], -1, -1)
     )
     return (
-        "<image>\nClassify this malignant ROSE cytology slide. "
-        "Choose one subtype from LUAD (adenocarcinoma), LUSC (squamous cell carcinoma), "
-        "SCLC (small-cell carcinoma), OTHERS (other malignancy), and "
-        "NSCLC_NOS (non-small-cell carcinoma, not otherwise specified).\n"
+        "<image>\nClassify this malignant ROSE cytology slide using the diagnostic hierarchy:\n"
+        "- SCLC: small-cell carcinoma\n"
+        "- NSCLC:\n"
+        "  - LUAD: adenocarcinoma (e.g., 3D/acinar/papillary clusters, eccentric nuclei, prominent nucleoli, foamy/vacuolated or delicate cytoplasm)\n"
+        "  - LUSC: squamous cell carcinoma (e.g., cohesive sheets or polygonal/spindle cells, dense/keratinized cytoplasm, sharp cell borders, hyperchromatic/pyknotic nuclei)\n"
+        "  - NSCLC_NOS: poorly differentiated NSCLC lacking recognizable glandular or squamous features even at high power (rare; use only as a last resort)\n"
+        "- OTHERS: other malignancy (non-NSCLC, non-SCLC)\n"
+        "Choose one subtype code from LUAD, LUSC, SCLC, NSCLC_NOS, or OTHERS.\n"
         f"Available levels: {levels}\n"
         f"Rendered overview magnification: ~{slide['overview_effective_mag']:g}x."
     )

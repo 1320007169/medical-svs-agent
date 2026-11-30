@@ -332,7 +332,7 @@ def _attempt(
     tool_mode: str = "auto",
     reference_only: bool = False,
     task: TrajectoryTask = TCGA_TASK,
-) -> tuple[dict[str, Any], dict[str, Image.Image]] | None:
+) -> tuple[dict[str, Any], dict[str, Image.Image], dict[str, Any]]:
     system = task.system_prompt + TEACHER_INSTRUCTIONS
     if reference is not None:
         system += (
@@ -358,6 +358,8 @@ def _attempt(
     urls = {overview["patch_id"]: overview_url}
     images: dict[str, Image.Image] = {}
     steps: list[dict[str, Any]] = []
+    turn_logs: list[dict[str, Any]] = []
+    last_error: str | None = None
     schemas = tool_schemas()
     for turn in range(1, max_turns + 1):
         started = time.monotonic()
@@ -389,6 +391,18 @@ def _attempt(
         if native:
             assistant["tool_calls"] = native
         messages.append(assistant)
+        turn_entry: dict[str, Any] = {
+            "turn": turn,
+            "seconds": round(elapsed, 3),
+            "tokens": tokens,
+            "current_level": current["level"],
+            "current_bbox_2d": current["bbox_2d"],
+            "raw_content": content,
+        }
+        if reasoning_content:
+            turn_entry["reasoning_content"] = reasoning_content
+        if native:
+            turn_entry["native_tool_calls"] = native
         try:
             reasoning, outcome = _parse_action(
                 content, native, reasoning_content=reasoning_content, answer_pattern=task.answer_pattern,
@@ -404,6 +418,8 @@ def _attempt(
                     for step in steps
                 ):
                     raise SlideError("Inspect a higher-power crop before giving the final label.")
+                turn_entry.update(parsed_type="answer", diagnosis=outcome, reasoning=reasoning)
+                turn_logs.append(turn_entry)
                 trajectory = {
                     "slide_id": slide["slide_id"],
                     "trajectory_schema": "with_return_views_v1",
@@ -420,14 +436,36 @@ def _attempt(
                         "content": f"<think>{reasoning}</think>\n<answer>{outcome}</answer>",
                     },
                 }
-                return trajectory, images
+                meta = {
+                    "outcome_status": "answered",
+                    "predicted_diagnosis": outcome,
+                    "turns_used": turn,
+                    "crops_count": sum(step["type"] == "reasoning_step" for step in steps),
+                    "returns_count": trajectory["return_view_count"],
+                    "levels_visited": [step["output_patch"]["level"] for step in steps],
+                    "last_error": last_error,
+                    "final_reasoning": reasoning,
+                    "turn_logs": turn_logs,
+                }
+                return trajectory, images, meta
             step, image = _tool_step(slide, service, outcome, reasoning, current, stack, len(steps) + 1)
         except SlideError as exc:
-            observation = json.dumps({"status": "error", "error": str(exc)})
+            last_error = str(exc)
+            turn_entry["error"] = last_error
+            turn_logs.append(turn_entry)
+            observation = json.dumps({"status": "error", "error": last_error})
             tool_payload = observation
             image_url = None
         else:
             steps.append(step)
+            turn_entry.update(
+                parsed_type="tool_call",
+                step=step["step"],
+                tool_name=outcome["name"],
+                tool_arguments=outcome["arguments"],
+                reasoning=reasoning,
+            )
+            turn_logs.append(turn_entry)
             current = step["output_patch"]
             if image is None:
                 image_url = urls[step["action"]["return_to_patch_id"]]
@@ -443,7 +481,35 @@ def _attempt(
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": tool_payload})
         if not native or image_url is not None:
             messages.append(_user_message(observation, image_url))
-    return None
+
+    partial_trajectory = {
+        "slide_id": slide["slide_id"],
+        "trajectory_schema": "with_return_views_v1",
+        "source": "autonomous" if reference is None else "reference_guided",
+        "system": task.system_prompt,
+        "user_prompt": prompt,
+        "overview": overview,
+        "trajectory": steps,
+        "return_view_count": sum(step["type"] == "return_level" for step in steps),
+        "final_answer": {
+            "slide_id": slide["slide_id"],
+            "diagnosis": "NO_ANSWER",
+            "summary_reasoning": last_error or f"Reached max_turns ({max_turns}) without a validated final answer.",
+            "content": "",
+        },
+    }
+    meta = {
+        "outcome_status": "max_turns_reached",
+        "predicted_diagnosis": None,
+        "turns_used": max_turns,
+        "crops_count": sum(step["type"] == "reasoning_step" for step in steps),
+        "returns_count": partial_trajectory["return_view_count"],
+        "levels_visited": [step["output_patch"]["level"] for step in steps],
+        "last_error": last_error,
+        "final_reasoning": None,
+        "turn_logs": turn_logs,
+    }
+    return partial_trajectory, images, meta
 
 
 class _BorrowedSlide:
@@ -497,6 +563,36 @@ def _write_case(
     temporary.replace(case_dir / TRAJECTORY_FILE)
 
 
+def _write_failed_attempt(
+    attempt_dir: Path,
+    slide: dict[str, Any],
+    trajectory: dict[str, Any],
+    images: dict[str, Image.Image],
+    meta: dict[str, Any],
+    attempt_number: int,
+) -> None:
+    if attempt_dir.exists():
+        shutil.rmtree(attempt_dir)
+    _write_case(attempt_dir, slide, trajectory, images)
+    trace = {
+        "slide_id": slide["slide_id"],
+        "attempt": attempt_number,
+        "ground_truth": slide["label"],
+        "outcome_status": meta["outcome_status"],
+        "predicted_diagnosis": meta["predicted_diagnosis"],
+        "turns_used": meta["turns_used"],
+        "crops_count": meta["crops_count"],
+        "returns_count": meta["returns_count"],
+        "levels_visited": meta["levels_visited"],
+        "last_error": meta["last_error"],
+        "final_reasoning": meta["final_reasoning"],
+        "turn_logs": meta["turn_logs"],
+    }
+    temporary = attempt_dir / "attempt_trace.json.tmp"
+    temporary.write_text(json.dumps(trace, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(attempt_dir / "attempt_trace.json")
+
+
 def synthesize_trajectories(
     manifest_path: Path,
     output_dir: Path,
@@ -513,6 +609,7 @@ def synthesize_trajectories(
     workers: int = 4,
     tool_mode: str = "auto",
     limit: int | None = None,
+    save_failed_attempts: bool = True,
     opener: Callable[[str], Any] | None = None,
     task: TrajectoryTask = TCGA_TASK,
 ) -> dict[str, Any]:
@@ -538,6 +635,9 @@ def synthesize_trajectories(
         raise ValueError("Manifest must have unique slide IDs that are valid directory names.")
     trajectories_dir = output_dir / "trajectories"
     trajectories_dir.mkdir(parents=True, exist_ok=True)
+    failed_dir = output_dir / "failed_attempts"
+    if save_failed_attempts:
+        failed_dir.mkdir(parents=True, exist_ok=True)
     all_pending = [
         slide for slide in slides
         if not (trajectories_dir / slide["slide_id"] / TRAJECTORY_FILE).is_file()
@@ -572,6 +672,7 @@ def synthesize_trajectories(
         selected = None
         attempts = 0
         api_failure = None
+        attempt_records: list[dict[str, Any]] = []
         with closing(opener(str(path))) as handle:
             borrowed = _BorrowedSlide(handle)
             service = OpenSlideCropService({slide_id: path}, opener=lambda _: borrowed, max_crop_side=max_crop_side)
@@ -588,7 +689,7 @@ def synthesize_trajectories(
                             reference += f"\nReference pathology report:\n{report}"
                 attempts += 1
                 try:
-                    candidate = _attempt(
+                    trajectory, images, meta = _attempt(
                         slide=slide, service=service, client=client, model=model, overview=overview,
                         overview_url=overview_url, max_turns=max_turns, reference=reference, usage=usage,
                         tool_mode=tool_mode, reference_only=reference_only, task=task,
@@ -598,20 +699,56 @@ def synthesize_trajectories(
                     if status is not None and status not in {408, 409, 429} and status < 500:
                         raise
                     api_failure = f"{type(exc).__name__} ({status})" if status else type(exc).__name__
+                    attempt_records.append({
+                        "attempt": attempts,
+                        "outcome_status": "api_error",
+                        "predicted_diagnosis": None,
+                        "error": api_failure,
+                    })
                     break
-                if candidate is None or candidate[0]["final_answer"]["diagnosis"] != slide["label"]:
+                predicted = meta["predicted_diagnosis"]
+                matched = meta["outcome_status"] == "answered" and predicted == slide["label"]
+                outcome_status = (
+                    "correct" if matched
+                    else "wrong_answer" if meta["outcome_status"] == "answered"
+                    else "max_turns_reached"
+                )
+                meta["outcome_status"] = outcome_status
+                record = {
+                    "attempt": attempts,
+                    "source": trajectory["source"],
+                    "outcome_status": outcome_status,
+                    "predicted_diagnosis": predicted,
+                    "turns_used": meta["turns_used"],
+                    "crops_count": meta["crops_count"],
+                    "returns_count": meta["returns_count"],
+                    "levels_visited": meta["levels_visited"],
+                    "last_error": meta["last_error"],
+                }
+                attempt_records.append(record)
+                LOGGER.info(
+                    "slide_id=%s attempt=%d outcome=%s pred=%s gt=%s turns=%d crops=%d levels=%s last_error=%s",
+                    slide_id, attempts, outcome_status, predicted, slide["label"],
+                    meta["turns_used"], meta["crops_count"], meta["levels_visited"], meta["last_error"],
+                )
+                if not matched:
+                    if save_failed_attempts:
+                        attempt_dir = failed_dir / f"{slide_id}__attempt_{attempts:02d}"
+                        _write_failed_attempt(attempt_dir, slide, trajectory, images, meta, attempts)
+                        record["trace_dir"] = str(attempt_dir)
                     continue
                 if selected is None:
-                    selected = candidate
-                trajectory = candidate[0]
+                    selected = (trajectory, images)
                 reaches_level0 = any(step["output_patch"]["level"] == 0 for step in trajectory["trajectory"])
                 if trajectory["return_view_count"] or reaches_level0:
-                    selected = candidate
+                    selected = (trajectory, images)
                     break
         result = {
             "slide_id": slide_id,
+            "ground_truth": slide["label"],
             "status": "completed" if selected else "teacher_api_error" if api_failure else "no_correct_trajectory",
             "attempts": attempts,
+            "attempt_records": attempt_records,
             "seconds": round(time.monotonic() - started, 3),
             **usage,
         }
@@ -628,12 +765,21 @@ def synthesize_trajectories(
     with ThreadPoolExecutor(max_workers=workers) as executor:
         results = list(executor.map(run_slide, pending))
     completed = sum(result["status"] == "completed" for result in results)
+    attempt_outcomes: Counter[str] = Counter()
+    attempt_predictions: Counter[str] = Counter()
+    for row in results:
+        for rec in row.get("attempt_records", []):
+            attempt_outcomes[rec["outcome_status"]] += 1
+            pred_key = rec["predicted_diagnosis"] or "NO_ANSWER"
+            attempt_predictions[f"{row['ground_truth']}->{pred_key}"] += 1
     report = {
         "eligible": len(slides),
         "resumed": resumed_count,
         "not_attempted": not_attempted_count,
         "completed": completed,
         "failed": len(results) - completed,
+        "attempt_outcomes": dict(attempt_outcomes),
+        "confusion_counts": dict(attempt_predictions),
         "slides": results,
     }
     summary_path = output_dir / "synthesis_summary.json"
@@ -661,6 +807,7 @@ def main() -> None:
     parser.add_argument("--max-crop-side", type=int, default=2048, help="Maximum crop image side in px")
     parser.add_argument("--workers", type=int, default=4, help="Concurrent slide workers")
     parser.add_argument("--limit", type=int, help="Optional cap on pending train slides to synthesize (e.g., 10 for smoke test)")
+    parser.add_argument("--no-save-failed-attempts", action="store_true", help="Disable writing failed attempt crops and traces under failed_attempts/")
     parser.add_argument("--retries", type=int, default=3, help="OpenAI SDK exponential-backoff retries")
     parser.add_argument("--timeout", type=float, default=120.0, help="Per-request HTTP timeout in seconds")
     parser.add_argument(
@@ -698,6 +845,7 @@ def main() -> None:
             enable_reference_fallback=args.enable_reference_fallback, max_attempts=args.max_attempts,
             max_turns=args.max_turns, max_crop_side=args.max_crop_side, workers=args.workers,
             tool_mode=args.tool_mode, limit=args.limit,
+            save_failed_attempts=not args.no_save_failed_attempts,
         )
     print(json.dumps({key: value for key, value in report.items() if key != "slides"}, indent=2))
 

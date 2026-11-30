@@ -389,7 +389,9 @@ def test_rose_uses_five_class_tasks_and_preserves_test_split(tmp_path, pipeline)
     synthesis, qc = run_rose_synthesis(work, client=client, model="teacher", workers=1, opener=opener)
     assert synthesis["eligible"] == synthesis["completed"] == qc["passed"] == 5
     assert "directly give one subtype code" in requests[0]["messages"][0]["content"]
+    assert "Reserve NSCLC_NOS strictly as a last resort" in requests[0]["messages"][0]["content"]
     assert all("Classify this malignant ROSE" in request["messages"][1]["content"][0]["text"] for request in requests)
+    assert "diagnostic hierarchy" in requests[0]["messages"][1]["content"][0]["text"]
     sft = list(read_jsonl(work / "export/rose_sft.jsonl"))
     assert {row["slide_id"] for row in sft} == set(LABEL_IDS)
     assert all(row["messages"][-1]["content"].endswith(f"<answer>{row['slide_id']}</answer>") for row in sft)
@@ -579,3 +581,76 @@ def test_boundary_1p24_threshold_limit_counts_and_sparse_cytology_tissue_ratio(t
     assert strict_qc["passed"] == 0
     assert strict_qc["slides"]["TCGA-AA-0001-01Z-00-DX1"]["reasons"] == ["low_tissue"]
     assert loose_qc["passed"] == 1
+
+
+def test_failed_attempt_diagnostics_and_html_review(tmp_path, pipeline):
+    from scripts.rose_trajectory_pipeline import LABEL_IDS, ROSE_TASK, prepare_rose_manifest
+
+    settings = (1, 4, 16)
+    opener = lambda _: FakeTCGASlide(settings, 20)
+    slide_path = _slide(tmp_path / "slides", "rose_luad_01")
+    labels = tmp_path / "rose_labels.json"
+    labels.write_text(json.dumps({
+        "dataset": "ROSE",
+        "slides": [{
+            "slide_id": "rose_luad_01",
+            "slide_path": str(slide_path),
+            "split": "train",
+            "label": "LUAD",
+            "global_label": LABEL_IDS["LUAD"],
+            "level_magnifications": [20 / n for n in settings],
+        }],
+    }), encoding="utf-8")
+    work = tmp_path / "rose_fail"
+    prepare_rose_manifest(labels, work, opener=opener)
+
+    # Attempt 1: zooms L2->L1->L0 and wrongly predicts NSCLC_NOS (early exit before max_turns).
+    # Attempt 2: hits max_turns=3 without a validated final answer (turn 3 gives invalid format).
+    client, _ = _client([
+        _call("Locate cellular cluster at low power.", "openslide_crop", 1, [100, 100, 300, 300]),
+        _call("Inspect cellular detail at 20x.", "openslide_crop", 0, [140, 140, 220, 220]),
+        _answer("NSCLC_NOS"),
+        _call("Inspect upper field first.", "openslide_crop", 1, [100, 100, 300, 300]),
+        _call("Inspect center cluster.", "openslide_crop", 0, [140, 140, 220, 220]),
+        SimpleNamespace(content="Uncertain morphology without valid tags."),
+    ])
+    run_dir = work / "synthesis"
+    summary = pipeline.synthesize(
+        work / "manifest.json", run_dir, client=client, model="gpt-6-astra",
+        opener=opener, max_attempts=2, max_turns=3, workers=1, tool_mode="text", task=ROSE_TASK,
+    )
+    assert summary["completed"] == 0
+    assert summary["failed"] == 1
+    assert summary["attempt_outcomes"] == {"wrong_answer": 1, "max_turns_reached": 1}
+    assert summary["confusion_counts"] == {"LUAD->NSCLC_NOS": 1, "LUAD->NO_ANSWER": 1}
+    assert list((run_dir / "trajectories").iterdir()) == []
+
+    slide_row = summary["slides"][0]
+    assert slide_row["ground_truth"] == "LUAD"
+    assert slide_row["status"] == "no_correct_trajectory"
+    rec1, rec2 = slide_row["attempt_records"]
+    assert rec1["outcome_status"] == "wrong_answer"
+    assert rec1["predicted_diagnosis"] == "NSCLC_NOS"
+    assert rec1["turns_used"] == 3 and rec1["crops_count"] == 2 and rec1["levels_visited"] == [1, 0]
+    assert rec2["outcome_status"] == "max_turns_reached"
+    assert rec2["predicted_diagnosis"] is None
+    assert rec2["last_error"] is not None
+
+    attempt1_dir = run_dir / "failed_attempts" / "rose_luad_01__attempt_01"
+    attempt2_dir = run_dir / "failed_attempts" / "rose_luad_01__attempt_02"
+    trace1 = json.loads((attempt1_dir / "attempt_trace.json").read_text(encoding="utf-8"))
+    trace2 = json.loads((attempt2_dir / "attempt_trace.json").read_text(encoding="utf-8"))
+    assert trace1["predicted_diagnosis"] == "NSCLC_NOS"
+    assert len(trace1["turn_logs"]) == 3
+    assert "<answer>NSCLC_NOS</answer>" in trace1["turn_logs"][2]["raw_content"]
+    assert (attempt1_dir / "patches" / "crop_02.jpg").is_file()
+    assert trace2["outcome_status"] == "max_turns_reached"
+    assert trace2["turn_logs"][2]["raw_content"] == "Uncertain morphology without valid tags."
+    assert trace2["turn_logs"][2]["error"] is not None
+
+    # Failed attempts can be rendered directly with step4_render_review_html.
+    review_html = tmp_path / "failed_review.html"
+    assert pipeline.review(run_dir / "failed_attempts", review_html, samples=10) == 2
+    rendered = review_html.read_text(encoding="utf-8")
+    assert "Answer NSCLC_NOS · Ground truth LUAD" in rendered
+    assert "Answer NO_ANSWER · Ground truth LUAD" in rendered
