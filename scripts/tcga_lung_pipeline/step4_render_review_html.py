@@ -27,6 +27,8 @@ header p, figcaption { color: #4a5568; }
 article { margin: 22px 0; padding: 20px; background: white; border: 1px solid #d6dce6;
           border-radius: 12px; overflow-wrap: anywhere; }
 article > header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+nav { display: flex; flex-wrap: wrap; gap: 16px; margin: 12px 0 24px; }
+section > h2 { font-size: 1.4rem; }
 .views { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
          gap: 20px; margin: 16px 0; align-items: start; }
 .steps { display: grid; gap: 12px; }
@@ -133,6 +135,17 @@ def _case_html(path: Path, qc: dict[str, Any]) -> str:
     )
 
 
+def _review_candidates(
+    trajectory_dir: Path, qc_summary: Path | None,
+) -> tuple[list[Path], dict[str, Any]]:
+    cases_dir = trajectory_dir / "trajectories"
+    if not cases_dir.is_dir():
+        cases_dir = trajectory_dir
+    candidates = sorted(cases_dir.glob("*/trajectory_with_returns.json"))
+    qc = json.loads(qc_summary.read_text(encoding="utf-8"))["slides"] if qc_summary else {}
+    return candidates, qc
+
+
 def render_review_html(
     trajectory_dir: Path,
     output: Path,
@@ -143,14 +156,10 @@ def render_review_html(
 ) -> int:
     if samples < 1:
         raise ValueError("samples must be positive")
-    cases_dir = trajectory_dir / "trajectories"
-    if not cases_dir.is_dir():
-        cases_dir = trajectory_dir
-    candidates = sorted(cases_dir.glob("*/trajectory_with_returns.json"))
+    candidates, qc = _review_candidates(trajectory_dir, qc_summary)
     if not candidates:
-        raise ValueError(f"no completed trajectories in {cases_dir}")
+        raise ValueError(f"no completed trajectories in {trajectory_dir}")
     selection = random.Random(seed).sample(candidates, min(samples, len(candidates)))
-    qc = json.loads(qc_summary.read_text(encoding="utf-8"))["slides"] if qc_summary else {}
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("w", encoding="utf-8") as handle:
         handle.write(f"{PAGE_START}<p>{len(selection)} of {len(candidates)} trajectories</p></header>\n")
@@ -158,6 +167,45 @@ def render_review_html(
             handle.write(_case_html(path, qc.get(path.parent.name, {})))
         handle.write("</body></html>\n")
     return len(selection)
+
+
+def render_batch_comparison(
+    original_run: Path,
+    reference_run: Path,
+    output: Path,
+    *,
+    samples: int = 15,
+    seed: int = 42,
+) -> dict[str, int]:
+    if samples < 1:
+        raise ValueError("samples must be positive")
+    cohorts = [
+        ("autonomous", "Original batch", original_run),
+        ("reference_guided", "Reference-guided retry", reference_run),
+    ]
+    selections = []
+    for source, title, run in cohorts:
+        candidates, qc = _review_candidates(run / "synthesis", run / "export/qc_summary.json")
+        passed = [path for path in candidates if qc.get(path.parent.name, {}).get("passed")]
+        selection = random.Random(seed).sample(passed, min(samples, len(passed)))
+        selections.append((source, title, selection, qc, len(passed)))
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_suffix(".html.tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        handle.write(
+            f"{PAGE_START}<p>QC-passed trajectories from the original and reference-guided batches.</p></header>\n"
+            '<nav aria-label="Review batches"><a href="#autonomous">Original batch</a>'
+            '<a href="#reference_guided">Reference-guided retry</a></nav>\n'
+        )
+        for source, title, selection, qc, total in selections:
+            handle.write(f'<section id="{source}"><h2>{title}</h2><p>{len(selection)} of {total} QC-passed trajectories</p>\n')
+            for path in selection:
+                handle.write(_case_html(path, qc[path.parent.name]))
+            handle.write("</section>\n")
+        handle.write("</body></html>\n")
+    temporary.replace(output)
+    return {source: len(selection) for source, _, selection, _, _ in selections}
 
 
 def main() -> None:

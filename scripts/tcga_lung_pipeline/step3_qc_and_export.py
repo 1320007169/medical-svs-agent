@@ -17,12 +17,11 @@ from medical_svs_agent.data import read_jsonl, validate_messages
 from medical_svs_agent.schema import RETURN_TOOL_NAME, TOOL_NAME, function_tool_schemas
 
 if __package__:
-    from .step2_synthesize_trajectories import HIGH_POWER_TERMS, STUDENT_SYSTEM_PROMPT, build_user_prompt
+    from .step2_synthesize_trajectories import HIGH_POWER_TERMS, TCGA_TASK, TrajectoryTask
 else:
-    from step2_synthesize_trajectories import HIGH_POWER_TERMS, STUDENT_SYSTEM_PROMPT, build_user_prompt
+    from step2_synthesize_trajectories import HIGH_POWER_TERMS, TCGA_TASK, TrajectoryTask
 
 
-LABELS = {"LUAD", "LUSC"}
 MESSAGE_TAGS = re.compile(r"</?(?:image|think|answer|tool_call|tool_response)>", re.IGNORECASE)
 
 
@@ -71,6 +70,8 @@ def _check_trajectory(
     tumor_boxes: list[list[int]] | None,
     min_anchor_iou: float,
     metrics: dict[str, Any],
+    *,
+    task: TrajectoryTask = TCGA_TASK,
 ) -> dict[str, Any]:
     trajectory = json.loads(trajectory_path.read_text(encoding="utf-8"))
     case_dir = trajectory_path.parent
@@ -100,7 +101,7 @@ def _check_trajectory(
     current_mag = slide["overview_effective_mag"]
     previous_crop = None
     high_power = False
-    messages = [{"role": "user", "content": build_user_prompt(slide)}]
+    messages = [{"role": "user", "content": task.user_prompt(slide)}]
     images = [str(clean_path)]
 
     def flag_fov(reasoning: str, magnification: float) -> None:
@@ -246,10 +247,10 @@ def _check_trajectory(
         "slide_id": slide["slide_id"],
         "slide_path": slide["slide_path"],
         "overview_path": str(clean_path),
-        "patient_id": slide["patient_id"],
+        "patient_id": slide.get("patient_id"),
         "split": slide["split"],
         "source": trajectory["source"],
-        "system": STUDENT_SYSTEM_PROMPT,
+        "system": task.system_prompt,
         "messages": messages,
         "images": images,
         "tools": json.dumps(function_tool_schemas(), ensure_ascii=False),
@@ -276,6 +277,7 @@ def qc_and_export(
     min_anchor_iou: float = 0.01,
     blind_filter_results: Path | None = None,
     rl_all_train: bool = False,
+    task: TrajectoryTask = TCGA_TASK,
 ) -> dict[str, Any]:
     """Apply the four QC gates and write training rows and a review report."""
     if not 0 <= min_anchor_iou <= 1:
@@ -294,7 +296,7 @@ def qc_and_export(
     review: dict[str, dict[str, Any]] = {}
     blind_filtered = 0
     for slide in slides:
-        if slide["label"] not in LABELS:
+        if slide["label"] not in task.labels:
             continue
         slide_id = slide["slide_id"]
         trajectory_path = trajectory_dir / slide_id / "trajectory_with_returns.json"
@@ -313,7 +315,7 @@ def qc_and_export(
             if anchors:
                 boxes = [anchor["level0_bbox"] for anchor in anchor_rows.get(slide_id, {}).get("tumor_anchors", [])]
             try:
-                row = _check_trajectory(slide, trajectory_path, boxes, min_anchor_iou, metrics)
+                row = _check_trajectory(slide, trajectory_path, boxes, min_anchor_iou, metrics, task=task)
             except (KeyError, TypeError, ValueError, OSError) as error:
                 metrics["reasons"].append("invalid_trajectory")
                 metrics["detail"] = str(error)
@@ -336,19 +338,20 @@ def qc_and_export(
                 blind_filtered += 1
                 continue
             rl_rows.append({
-                **{key: slide[key] for key in ("slide_id", "slide_path", "overview_path", "patient_id", "split")},
-                "question": build_user_prompt(slide).removeprefix("<image>\n"),
+                **{key: slide[key] for key in ("slide_id", "slide_path", "overview_path", "split")},
+                "patient_id": slide.get("patient_id"),
+                "question": task.user_prompt(slide).removeprefix("<image>\n"),
                 "answer": slide["label"],
             })
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    for name, rows in (("tcga_lung_sft.jsonl", sft_rows), ("tcga_lung_rl.jsonl", rl_rows)):
+    for name, rows in ((f"{task.dataset_name}_sft.jsonl", sft_rows), (f"{task.dataset_name}_rl.jsonl", rl_rows)):
         with (output_dir / name).open("w", encoding="utf-8") as handle:
             for row in rows:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     dataset_info = {
-        "tcga_lung_sft": {
-            "file_name": "tcga_lung_sft.jsonl",
+        f"{task.dataset_name}_sft": {
+            "file_name": f"{task.dataset_name}_sft.jsonl",
             "formatting": "sharegpt",
             "columns": {key: key for key in ("messages", "system", "tools", "images")},
             "tags": {

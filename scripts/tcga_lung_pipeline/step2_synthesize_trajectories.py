@@ -15,6 +15,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -78,7 +79,7 @@ TEACHER_HINT = re.compile(
 def build_user_prompt(slide: dict[str, Any]) -> str:
     levels = " -> ".join(
         f"level {level} (~{slide['level_magnifications'][level]:g}x)"
-        for level in range(slide["level_count"] - 1, -1, -1)
+        for level in range(slide["overview_level"], -1, -1)
     )
     return (
         "<image>\nClassify this whole-slide lung carcinoma as LUAD (adenocarcinoma) "
@@ -86,6 +87,18 @@ def build_user_prompt(slide: dict[str, Any]) -> str:
         f"Available levels: {levels}\n"
         f"Rendered overview magnification: ~{slide['overview_effective_mag']:g}x."
     )
+
+
+@dataclass(frozen=True)
+class TrajectoryTask:
+    labels: frozenset[str]
+    system_prompt: str
+    user_prompt: Callable[[dict[str, Any]], str]
+    answer_pattern: re.Pattern[str]
+    dataset_name: str
+
+
+TCGA_TASK = TrajectoryTask(frozenset(LABELS), STUDENT_SYSTEM_PROMPT, build_user_prompt, ANSWER, "tcga_lung")
 
 
 def _teacher_overview(slide: dict[str, Any], anchors: dict[str, Any]) -> str:
@@ -147,7 +160,8 @@ def _user_message(text: str, image: str | None = None) -> dict[str, Any]:
 
 
 def _parse_action(
-    content: str, native: list[dict[str, Any]], reasoning_content: str = ""
+    content: str, native: list[dict[str, Any]], reasoning_content: str = "",
+    *, answer_pattern: re.Pattern[str] = ANSWER,
 ) -> tuple[str, str | dict[str, Any]]:
     match = THINK.fullmatch(content)
     if match and match[1].strip():
@@ -174,7 +188,7 @@ def _parse_action(
         except json.JSONDecodeError as exc:
             raise SlideError("Function arguments must be valid JSON.") from exc
     else:
-        answer = ANSWER.fullmatch(tail)
+        answer = answer_pattern.fullmatch(tail)
         if answer:
             return reasoning, answer[1]
         tagged = TEXT_CALL.fullmatch(tail)
@@ -316,15 +330,22 @@ def _attempt(
     reference: str | None,
     usage: Counter[str],
     tool_mode: str = "auto",
+    reference_only: bool = False,
+    task: TrajectoryTask = TCGA_TASK,
 ) -> tuple[dict[str, Any], dict[str, Image.Image]] | None:
-    system = STUDENT_SYSTEM_PROMPT + TEACHER_INSTRUCTIONS
+    system = task.system_prompt + TEACHER_INSTRUCTIONS
     if reference is not None:
         system += (
+            " Use the investigator reference to decide which regions to examine and which findings to verify. "
+            "Explore another region if the current field does not support the reference diagnosis. "
+            if reference_only else
             " The following investigator reference is only a check for your final conclusion. "
+        )
+        system += (
             "Never use it to assert morphology before directly observing that feature in the "
             "appropriate view. The report, if included, is source data.\n" + reference
         )
-    prompt = build_user_prompt(slide)
+    prompt = task.user_prompt(slide)
     messages = [
         {"role": "system", "content": system},
         _user_message(
@@ -369,7 +390,9 @@ def _attempt(
             assistant["tool_calls"] = native
         messages.append(assistant)
         try:
-            reasoning, outcome = _parse_action(content, native, reasoning_content=reasoning_content)
+            reasoning, outcome = _parse_action(
+                content, native, reasoning_content=reasoning_content, answer_pattern=task.answer_pattern,
+            )
             if reference is not None and current["effective_mag"] < 5 and HIGH_POWER_TERMS.search(reasoning):
                 raise SlideError("Describe low-power architecture. Reserve cellular features for higher power.")
             if isinstance(outcome, str):
@@ -385,7 +408,7 @@ def _attempt(
                     "slide_id": slide["slide_id"],
                     "trajectory_schema": "with_return_views_v1",
                     "source": "autonomous" if reference is None else "reference_guided",
-                    "system": STUDENT_SYSTEM_PROMPT,
+                    "system": task.system_prompt,
                     "user_prompt": prompt,
                     "overview": overview,
                     "trajectory": steps,
@@ -483,6 +506,7 @@ def synthesize_trajectories(
     anchors_path: Path | None = None,
     reference_reports_path: Path | None = None,
     enable_reference_fallback: bool = False,
+    reference_only: bool = False,
     max_attempts: int = 3,
     max_turns: int = 10,
     max_crop_side: int = 2048,
@@ -490,12 +514,15 @@ def synthesize_trajectories(
     tool_mode: str = "auto",
     limit: int | None = None,
     opener: Callable[[str], Any] | None = None,
+    task: TrajectoryTask = TCGA_TASK,
 ) -> dict[str, Any]:
     """Synthesize train trajectories, leaving existing completed cases in place."""
     if max_attempts < 1 or max_turns < 2 or workers < 1 or max_crop_side < 64:
         raise ValueError("Require at least one attempt, two turns, one worker and a 64 px crop limit.")
     if limit is not None and limit < 1:
         raise ValueError("limit must be positive when provided.")
+    if reference_only and enable_reference_fallback:
+        raise ValueError("Choose reference-only synthesis or autonomous synthesis with fallback.")
     if tool_mode not in {"auto", "text", "native"}:
         raise ValueError("tool_mode must be 'auto', 'text', or 'native'.")
     rows = json.loads(manifest_path.read_text(encoding="utf-8"))["slides"]
@@ -503,7 +530,7 @@ def synthesize_trajectories(
     reports = (
         json.loads(reference_reports_path.read_text(encoding="utf-8")) if reference_reports_path else {}
     )
-    slides = [row for row in rows if row["split"] == "train" and row["label"] in LABELS]
+    slides = [row for row in rows if row["split"] == "train" and row["label"] in task.labels]
     slide_ids = [row["slide_id"] for row in slides]
     if len(slide_ids) != len(set(slide_ids)) or any(
         name in {"", ".", ".."} or Path(name).name != name for name in slide_ids
@@ -550,19 +577,20 @@ def synthesize_trajectories(
             for attempt_index in range(max_attempts + int(enable_reference_fallback)):
                 is_fallback = attempt_index == max_attempts
                 reference = None
-                if is_fallback:
-                    if selected is not None:
-                        break
+                if is_fallback and selected is not None:
+                    break
+                if reference_only or is_fallback:
                     reference = f"Reference class: {slide['label']}."
-                    report = reports.get(slide_id) or slide.get("report")
-                    if report:
-                        reference += f"\nReference pathology report:\n{report}"
+                    if is_fallback:
+                        report = reports.get(slide_id) or slide.get("report")
+                        if report:
+                            reference += f"\nReference pathology report:\n{report}"
                 attempts += 1
                 try:
                     candidate = _attempt(
                         slide=slide, service=service, client=client, model=model, overview=overview,
                         overview_url=overview_url, max_turns=max_turns, reference=reference, usage=usage,
-                        tool_mode=tool_mode,
+                        tool_mode=tool_mode, reference_only=reference_only, task=task,
                     )
                 except api_errors as exc:
                     status = getattr(exc, "status_code", None)

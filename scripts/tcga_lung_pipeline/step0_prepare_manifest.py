@@ -106,10 +106,17 @@ def _number(value: Any) -> float | None:
 
 
 def _cache_slide(
-    slide_path: Path, cache_dir: Path, overview_side: int, opener: Callable[[str], Any]
+    slide_path: Path,
+    cache_dir: Path,
+    overview_side: int,
+    opener: Callable[[str], Any],
+    *,
+    overview_level: int | None = None,
 ) -> dict[str, Any]:
     stat = slide_path.stat()
     stamp = [str(slide_path), stat.st_size, stat.st_mtime_ns, overview_side]
+    if overview_level is not None:
+        stamp.append(overview_level)
     clean_path = cache_dir / "overview_clean.jpg"
     grid_path = cache_dir / "overview_grid.jpg"
     mask_path = cache_dir / "tissue_mask.png"
@@ -121,7 +128,7 @@ def _cache_slide(
 
     slide = opener(str(slide_path))
     try:
-        overview, clean = render_slide_overview(slide, max_side=overview_side)
+        overview, clean = render_slide_overview(slide, level=overview_level, max_side=overview_side)
         properties = slide.properties
         mpp_x = _number(properties.get("openslide.mpp-x"))
         mpp_y = _number(properties.get("openslide.mpp-y"))
@@ -150,6 +157,7 @@ def _cache_slide(
         slide.close()
 
     cache_dir.mkdir(parents=True, exist_ok=True)
+    metadata_path.unlink(missing_ok=True)
     clean.save(clean_path, "JPEG", quality=92)
     _grid(clean).save(grid_path, "JPEG", quality=92)
     _otsu_mask(clean).save(mask_path, "PNG")
@@ -223,6 +231,11 @@ def prepare_manifest(
         }
         if entry.get("report"):
             row["report"] = str(entry["report"]).strip()
+        raw_level = entry.get("overview_level")
+        if raw_level is not None and raw_level != "":
+            if not re.fullmatch(r"[0-9]+", str(raw_level).strip()):
+                raise ValueError(f"invalid overview_level for {path}: {raw_level!r}")
+            row["overview_level"] = int(raw_level)
         rows.append(row)
     if not rows:
         raise ValueError("no labeled TCGA slides matched the input and filters")
@@ -247,7 +260,11 @@ def prepare_manifest(
 
     def _cache_row(row: dict[str, Any]) -> dict[str, Any]:
         return _cache_slide(
-            Path(row["slide_path"]), output_dir / "slides" / row["slide_id"], overview_side, opener
+            Path(row["slide_path"]),
+            output_dir / "slides" / row["slide_id"],
+            overview_side,
+            opener,
+            overview_level=row.get("overview_level"),
         )
 
     if workers == 1:

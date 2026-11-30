@@ -54,6 +54,8 @@ environment.
 
 ## Source data
 
+For ROSE cytology, see the [subtype labels and trajectory pipeline](docs/rose_cytology/README.md).
+
 The Hugging Face dataset `albert13200/wsi-cot-811-positive-complete-20260804`
 and its local download use this layout:
 

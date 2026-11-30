@@ -136,6 +136,32 @@ def test_manifest_label_table_dx_filter_and_patient_split(tmp_path, pipeline):
     assert opener.call_count == len(diagnoses)
 
 
+def test_manifest_uses_explicit_overview_level(tmp_path, pipeline):
+    from scripts.tcga_lung_pipeline.step2_synthesize_trajectories import build_user_prompt
+
+    source = tmp_path / "slides"
+    slide = _slide(source, "TCGA-AA-0001-01Z-00-DX1")
+    labels = tmp_path / "labels.csv"
+    labels.write_text(f"filename,label,overview_level\n{slide.name},LUAD,2\n", encoding="utf-8")
+    opener = Mock(side_effect=lambda _: FakeTCGASlide((1, 4, 16, 64), 40))
+
+    cache = tmp_path / "cache"
+    configured = pipeline.prepare(source, cache, labels=labels, opener=opener)["slides"][0]
+    assert configured["overview_level"] == 2
+    assert configured["overview_effective_mag"] == 2.5
+    prompt = build_user_prompt(configured)
+    assert "Available levels: level 2 (~2.5x) -> level 1 (~10x) -> level 0 (~40x)" in prompt
+    assert "level 3" not in prompt
+    assert pipeline.prepare(source, cache, labels=labels, opener=opener)["slides"][0] == configured
+    assert opener.call_count == 1
+
+    labels.write_text(f"filename,label\n{slide.name},LUAD\n", encoding="utf-8")
+    default = pipeline.prepare(source, cache, labels=labels, opener=opener)["slides"][0]
+    assert default["overview_level"] == 3
+    assert default["overview_effective_mag"] == 0.625
+    assert opener.call_count == 2
+
+
 def test_patient_held_out_anchor_folds_and_selection(pipeline):
     rows = [
         {"slide_id": f"{label}-{patient}-{replicate}", "patient_id": f"{label}-{patient}", "label": label}
@@ -298,6 +324,77 @@ def test_reference_fallback_without_anchors(tmp_path, pipeline):
     assert report_text not in payload and "Reference class:" not in payload
     assert "The overview shows mitotic figures." not in payload
     assert pipeline.qc(cache / "manifest.json", run_dir, tmp_path / "exported")["passed"] == 1
+
+
+def test_reference_retry_uses_local_label_and_keeps_batches_separate(tmp_path, pipeline):
+    from scripts.tcga_lung_pipeline.retry_failed_with_reference import retry_failed_with_reference
+
+    source = tmp_path / "slides"
+    good = _slide(source, "TCGA-AA-0001-01Z-00-DX1", "LUAD")
+    failed = _slide(source, "TCGA-AA-0002-01Z-00-DX1", "LUSC")
+    opener = lambda _: FakeTCGASlide((1, 4), 20)
+    cache = tmp_path / "cache"
+    pipeline.prepare(source, cache, val_fraction=0, test_fraction=0, opener=opener)
+    manifest = cache / "manifest.json"
+    original = tmp_path / "original"
+    crop = _call("A dense tissue focus warrants close inspection.", "openslide_crop", 0, [100, 100, 150, 150])
+    client, _ = _client([crop, _answer("LUAD"), crop, _answer("LUAD")])
+    pipeline.synthesize(manifest, original / "synthesis", client=client, model="teacher",
+                        opener=opener, max_attempts=1, workers=1)
+    pipeline.qc(manifest, original / "synthesis", original / "export")
+
+    client, requests = _client([crop, _answer("LUSC")])
+    retry = tmp_path / "retry"
+    result = retry_failed_with_reference(
+        manifest, original, retry, client=client, model="teacher", opener=opener, workers=1,
+    )
+    assert result["selected"] == result["qc_passed"] == 1
+    assert result["review_samples"] == {"autonomous": 1, "reference_guided": 1}
+    assert "Reference class: LUSC." in requests[0]["messages"][0]["content"]
+    row, = read_jsonl(retry / "export/tcga_lung_sft.jsonl")
+    assert row["slide_id"] == failed.stem and row["source"] == "reference_guided"
+    assert "Reference class:" not in row["system"]
+    original_row, = read_jsonl(original / "export/tcga_lung_sft.jsonl")
+    assert original_row["slide_id"] == good.stem and original_row["source"] == "autonomous"
+    review = (retry / "batch_comparison.html").read_text(encoding="utf-8")
+    assert review.count("<article>") == 2
+    assert review.count('<img src="data:image/jpeg;base64,') == 4
+
+
+def test_rose_uses_five_class_tasks_and_preserves_test_split(tmp_path, pipeline):
+    from scripts.rose_trajectory_pipeline import LABEL_IDS, prepare_rose_manifest, run_rose_synthesis
+    from scripts.tcga_lung_pipeline.step2_synthesize_trajectories import _parse_action
+    from medical_svs_agent.slide import SlideError
+
+    settings = (1, 2, 4, 8, 16, 32)
+    opener = lambda _: FakeTCGASlide(settings, 20)
+    rows = []
+    for label, global_label in LABEL_IDS.items():
+        source = _slide(tmp_path, label)
+        rows.append({"slide_id": label, "slide_path": str(source), "split": "train", "label": label,
+                     "global_label": global_label, "level_magnifications": [20 / n for n in settings]})
+    rows.append({**rows[0], "slide_id": "holdout", "split": "test"})
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"dataset": "ROSE", "slides": rows}))
+    work = tmp_path / "rose"
+    manifest = prepare_rose_manifest(labels, work, opener=opener)
+    assert {row["overview_level"] for row in manifest["slides"]} == {4}
+
+    responses = []
+    for label in LABEL_IDS:
+        responses.extend(_call("Inspect the cell-rich field.", "openslide_crop", level, [100, 100, 150, 150])
+                         for level in (3, 2, 1, 0))
+        responses.append(_answer(label))
+    client, requests = _client(responses)
+    synthesis, qc = run_rose_synthesis(work, client=client, model="teacher", workers=1, opener=opener)
+    assert synthesis["eligible"] == synthesis["completed"] == qc["passed"] == 5
+    assert "directly give one subtype code" in requests[0]["messages"][0]["content"]
+    assert all("Classify this malignant ROSE" in request["messages"][1]["content"][0]["text"] for request in requests)
+    sft = list(read_jsonl(work / "export/rose_sft.jsonl"))
+    assert {row["slide_id"] for row in sft} == set(LABEL_IDS)
+    assert all(row["messages"][-1]["content"].endswith(f"<answer>{row['slide_id']}</answer>") for row in sft)
+    with pytest.raises(SlideError):
+        _parse_action(_answer("SCLC").content, [])
 
 
 def test_rl_builder_groups_patient_rows(tmp_path, monkeypatch):
