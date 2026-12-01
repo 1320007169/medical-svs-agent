@@ -176,8 +176,12 @@ def run_rose_synthesis(
     model: str,
     workers: int = 4,
     limit: int | None = None,
-    max_turns: int = 12,
-    max_attempts: int = 3,
+    max_turns: int = 10,
+    max_attempts: int = 2,
+    max_crop_side: int = 2048,
+    image_history: str = "full",
+    reasoning_effort: str | None = None,
+    stop_on_first_correct: bool = True,
     enable_reference_fallback: bool = False,
     min_tissue_ratio: float = 0.05,
     opener: Callable[[str], Any] | None = None,
@@ -189,7 +193,9 @@ def run_rose_synthesis(
         raise ValueError("Expected a prepared ROSE manifest")
     synthesis = synthesize_trajectories(
         manifest, synthesis_dir, client=client, model=model, workers=workers, limit=limit,
-        max_turns=max_turns, max_attempts=max_attempts,
+        max_turns=max_turns, max_attempts=max_attempts, max_crop_side=max_crop_side,
+        image_history=image_history, reasoning_effort=reasoning_effort,
+        stop_on_first_correct=stop_on_first_correct,
         enable_reference_fallback=enable_reference_fallback,
         opener=opener, tool_mode="text", task=ROSE_TASK,
     )
@@ -207,8 +213,22 @@ def main() -> None:
     parser.add_argument("--prepare-only", action="store_true", help="Cache overviews and write the manifest")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--limit", type=int, help="Maximum pending training slides to send to the teacher")
-    parser.add_argument("--max-turns", type=int, default=12, help="Teacher turns per attempt (default: 12 for 5-7 level ROSE pyramids)")
-    parser.add_argument("--max-attempts", type=int, default=3, help="Autonomous attempts per slide")
+    parser.add_argument("--max-turns", type=int, default=10, help="Teacher turns per attempt (default: 10, with turn-budget countdown)")
+    parser.add_argument("--max-attempts", type=int, default=2, help="Autonomous attempts per slide (default: 2)")
+    parser.add_argument("--max-crop-side", type=int, default=2048, help="Maximum crop image side in px (default: 2048; try 1536 to reduce per-image vision tokens)")
+    parser.add_argument("--overview-side", type=int, default=1536, help="Overview image max side in px (keep 1536 when resuming existing runs)")
+    parser.add_argument(
+        "--image-history",
+        choices=("full", "low_history", "latest_only"),
+        default="full",
+        help="How to retain older images ('full' preserves prompt cache; use 'low_history' or 'latest_only' when cached_tokens=0)",
+    )
+    parser.add_argument("--reasoning-effort", help="Optional OpenAI-compatible reasoning_effort (e.g. low, medium, high, xhigh)")
+    parser.add_argument(
+        "--prefer-deep-or-backtrack",
+        action="store_true",
+        help="Keep sampling extra attempts after a correct level-1 answer to search for a level-0 or backtrack trajectory",
+    )
     parser.add_argument("--min-overview-mag", type=float, default=MIN_OVERVIEW_MAG, help="Minimum native overview magnification (default: 1.24)")
     parser.add_argument("--min-tissue-ratio", type=float, default=0.05, help="Minimum foreground tissue fraction for ROSE cytology crops (default: 0.05)")
     parser.add_argument("--enable-reference-fallback", action="store_true", help="Allow a final reference-guided attempt after autonomous failures")
@@ -222,7 +242,8 @@ def main() -> None:
     with (args.output_dir / ".rose.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         manifest = prepare_rose_manifest(
-            args.labels, args.output_dir, workers=args.workers, min_overview_mag=args.min_overview_mag,
+            args.labels, args.output_dir, workers=args.workers,
+            overview_side=args.overview_side, min_overview_mag=args.min_overview_mag,
         )
         result = {
             "manifest": str(args.output_dir / "manifest.json"),
@@ -236,6 +257,9 @@ def main() -> None:
                 synthesis, qc = run_rose_synthesis(
                     args.output_dir, client=client, model=args.model, workers=args.workers, limit=args.limit,
                     max_turns=args.max_turns, max_attempts=args.max_attempts,
+                    max_crop_side=args.max_crop_side, image_history=args.image_history,
+                    reasoning_effort=args.reasoning_effort,
+                    stop_on_first_correct=not args.prefer_deep_or_backtrack,
                     enable_reference_fallback=args.enable_reference_fallback,
                     min_tissue_ratio=args.min_tissue_ratio,
                 )

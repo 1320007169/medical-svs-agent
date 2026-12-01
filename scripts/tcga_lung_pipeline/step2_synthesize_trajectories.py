@@ -147,6 +147,91 @@ def _view_hint(
     return text
 
 
+def _can_answer_now(steps: list[dict[str, Any]]) -> bool:
+    if steps and steps[-1]["type"] == "return_level":
+        return False
+    return any(
+        step["type"] == "reasoning_step"
+        and (step["output_patch"]["level"] <= 1 or step["output_patch"]["effective_mag"] >= 10)
+        for step in steps
+    )
+
+
+def _turn_budget_hint(next_turn: int, max_turns: int, *, can_answer: bool) -> str:
+    turns_left = max_turns - next_turn + 1
+    if turns_left <= 1:
+        if can_answer:
+            return (
+                f" Final turn ({next_turn}/{max_turns}): do not call any tool; summarize observed "
+                "findings in <think>...</think> and output <answer>...</answer> now."
+            )
+        return (
+            f" Final turn ({next_turn}/{max_turns}): this attempt ends after this turn; "
+            "output <answer>...</answer> if a high-power crop has been inspected."
+        )
+    if turns_left == 2:
+        if can_answer:
+            return (
+                f" Budget warning: turn {next_turn}/{max_turns} (2 turns left). "
+                "Finish your final check or output <answer>...</answer> now."
+            )
+        return (
+            f" Budget warning: turn {next_turn}/{max_turns} (2 turns left). "
+            "Crop directly to a high-power field now so you can output <answer>...</answer> on the final turn."
+        )
+    return f" Turn {next_turn}/{max_turns} ({turns_left} turns left)."
+
+
+def _usage_field(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _extract_usage(token_usage: Any) -> dict[str, int]:
+    prompt_details = _usage_field(token_usage, "prompt_tokens_details")
+    completion_details = _usage_field(token_usage, "completion_tokens_details")
+    cached = _usage_field(prompt_details, "cached_tokens")
+    if cached is None:
+        cached = _usage_field(token_usage, "prompt_cache_hit_tokens")
+    reasoning = _usage_field(completion_details, "reasoning_tokens")
+    return {
+        "prompt_tokens": int(_usage_field(token_usage, "prompt_tokens") or 0),
+        "cached_tokens": int(cached or 0),
+        "completion_tokens": int(_usage_field(token_usage, "completion_tokens") or 0),
+        "reasoning_tokens": int(reasoning or 0),
+        "total_tokens": int(_usage_field(token_usage, "total_tokens") or 0),
+    }
+
+
+def _compact_image_history(messages: list[dict[str, Any]], mode: str) -> None:
+    """Optionally reduce older image payloads when API prompt caching is unavailable."""
+    if mode == "full":
+        return
+    # Keep the latest message untouched; downgrade or omit older image payloads.
+    for index, message in enumerate(messages[:-1]):
+        if message.get("role") != "user" or not isinstance(message.get("content"), list):
+            continue
+        is_overview = index == 1
+        updated: list[dict[str, Any]] = []
+        for item in message["content"]:
+            if isinstance(item, dict) and item.get("type") == "image_url":
+                if mode == "low_history" or is_overview:
+                    image_url = dict(item["image_url"])
+                    image_url["detail"] = "low"
+                    updated.append({"type": "image_url", "image_url": image_url})
+                else:
+                    updated.append({
+                        "type": "text",
+                        "text": "[Previous crop image omitted; rely on earlier <think> and tool metadata.]",
+                    })
+            else:
+                updated.append(item)
+        message["content"] = updated
+
+
 def _user_message(text: str, image: str | None = None) -> dict[str, Any]:
     if image is None:
         return {"role": "user", "content": text}
@@ -331,6 +416,8 @@ def _attempt(
     usage: Counter[str],
     tool_mode: str = "auto",
     reference_only: bool = False,
+    image_history: str = "full",
+    reasoning_effort: str | None = None,
     task: TrajectoryTask = TCGA_TASK,
 ) -> tuple[dict[str, Any], dict[str, Image.Image], dict[str, Any]]:
     system = task.system_prompt + TEACHER_INSTRUCTIONS
@@ -349,7 +436,10 @@ def _attempt(
     messages = [
         {"role": "system", "content": system},
         _user_message(
-            prompt.removeprefix("<image>\n") + "\n" + _view_hint(slide, overview, service.max_crop_side),
+            prompt.removeprefix("<image>\n")
+            + "\n"
+            + _view_hint(slide, overview, service.max_crop_side)
+            + _turn_budget_hint(1, max_turns, can_answer=False),
             overview_url,
         ),
     ]
@@ -366,13 +456,11 @@ def _attempt(
         request_kwargs: dict[str, Any] = {"model": model, "messages": messages}
         if tool_mode != "text":
             request_kwargs["tools"] = schemas
+        if reasoning_effort:
+            request_kwargs["reasoning_effort"] = reasoning_effort
         response = client.chat.completions.create(**request_kwargs)
         elapsed = time.monotonic() - started
-        token_usage = getattr(response, "usage", None)
-        tokens = {
-            key: getattr(token_usage, key, 0) or 0
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-        }
+        tokens = _extract_usage(getattr(response, "usage", None))
         usage.update(tokens)
         usage.update({"requests": 1})
         LOGGER.info("slide_id=%s turn=%d seconds=%.2f tokens=%s", slide["slide_id"], turn, elapsed, tokens)
@@ -453,8 +541,12 @@ def _attempt(
             last_error = str(exc)
             turn_entry["error"] = last_error
             turn_logs.append(turn_entry)
-            observation = json.dumps({"status": "error", "error": last_error})
-            tool_payload = observation
+            tool_payload = json.dumps({"status": "error", "error": last_error})
+            observation = tool_payload
+            if turn < max_turns:
+                observation += "\n" + _turn_budget_hint(
+                    turn + 1, max_turns, can_answer=_can_answer_now(steps)
+                )
             image_url = None
         else:
             steps.append(step)
@@ -477,10 +569,16 @@ def _attempt(
             observation = tool_payload + "\n" + _view_hint(
                 slide, current, service.max_crop_side
             )
+            if turn < max_turns:
+                observation += _turn_budget_hint(
+                    turn + 1, max_turns, can_answer=_can_answer_now(steps)
+                )
         for call in native:
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": tool_payload})
         if not native or image_url is not None:
             messages.append(_user_message(observation, image_url))
+            if image_url is not None and turn < max_turns:
+                _compact_image_history(messages, image_history)
 
     partial_trajectory = {
         "slide_id": slide["slide_id"],
@@ -608,6 +706,9 @@ def synthesize_trajectories(
     max_crop_side: int = 2048,
     workers: int = 4,
     tool_mode: str = "auto",
+    image_history: str = "full",
+    reasoning_effort: str | None = None,
+    stop_on_first_correct: bool = True,
     limit: int | None = None,
     save_failed_attempts: bool = True,
     opener: Callable[[str], Any] | None = None,
@@ -622,6 +723,8 @@ def synthesize_trajectories(
         raise ValueError("Choose reference-only synthesis or autonomous synthesis with fallback.")
     if tool_mode not in {"auto", "text", "native"}:
         raise ValueError("tool_mode must be 'auto', 'text', or 'native'.")
+    if image_history not in {"full", "low_history", "latest_only"}:
+        raise ValueError("image_history must be 'full', 'low_history', or 'latest_only'.")
     rows = json.loads(manifest_path.read_text(encoding="utf-8"))["slides"]
     anchors = json.loads(anchors_path.read_text(encoding="utf-8"))["slides"] if anchors_path else {}
     reports = (
@@ -692,7 +795,8 @@ def synthesize_trajectories(
                     trajectory, images, meta = _attempt(
                         slide=slide, service=service, client=client, model=model, overview=overview,
                         overview_url=overview_url, max_turns=max_turns, reference=reference, usage=usage,
-                        tool_mode=tool_mode, reference_only=reference_only, task=task,
+                        tool_mode=tool_mode, reference_only=reference_only, image_history=image_history,
+                        reasoning_effort=reasoning_effort, task=task,
                     )
                 except api_errors as exc:
                     status = getattr(exc, "status_code", None)
@@ -739,6 +843,8 @@ def synthesize_trajectories(
                     continue
                 if selected is None:
                     selected = (trajectory, images)
+                if stop_on_first_correct:
+                    break
                 reaches_level0 = any(step["output_patch"]["level"] == 0 for step in trajectory["trajectory"])
                 if trajectory["return_view_count"] or reaches_level0:
                     selected = (trajectory, images)
@@ -767,11 +873,24 @@ def synthesize_trajectories(
     completed = sum(result["status"] == "completed" for result in results)
     attempt_outcomes: Counter[str] = Counter()
     attempt_predictions: Counter[str] = Counter()
+    usage_totals: Counter[str] = Counter()
+    usage_keys = (
+        "requests", "prompt_tokens", "cached_tokens",
+        "completion_tokens", "reasoning_tokens", "total_tokens",
+    )
     for row in results:
+        for key in usage_keys:
+            usage_totals[key] += int(row.get(key, 0) or 0)
         for rec in row.get("attempt_records", []):
             attempt_outcomes[rec["outcome_status"]] += 1
             pred_key = rec["predicted_diagnosis"] or "NO_ANSWER"
             attempt_predictions[f"{row['ground_truth']}->{pred_key}"] += 1
+    usage_summary = {key: usage_totals[key] for key in usage_keys}
+    usage_summary["cache_hit_rate"] = (
+        round(usage_summary["cached_tokens"] / usage_summary["prompt_tokens"], 4)
+        if usage_summary["prompt_tokens"]
+        else 0.0
+    )
     report = {
         "eligible": len(slides),
         "resumed": resumed_count,
@@ -780,6 +899,7 @@ def synthesize_trajectories(
         "failed": len(results) - completed,
         "attempt_outcomes": dict(attempt_outcomes),
         "confusion_counts": dict(attempt_predictions),
+        "usage_totals": usage_summary,
         "slides": results,
     }
     summary_path = output_dir / "synthesis_summary.json"
@@ -817,6 +937,21 @@ def main() -> None:
         help="Tool protocol sent to teacher API ('text' omits native tools= to keep <think> intact)",
     )
     parser.add_argument(
+        "--image-history",
+        choices=("full", "low_history", "latest_only"),
+        default="full",
+        help="How to retain older images in multi-turn context ('full' preserves API prompt cache; use 'low_history' or 'latest_only' when cached_tokens=0)",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        help="Optional OpenAI-compatible reasoning_effort value (e.g. low, medium, high, xhigh)",
+    )
+    parser.add_argument(
+        "--prefer-deep-or-backtrack",
+        action="store_true",
+        help="Continue extra attempts after a correct level-1 answer to search for a level-0 or backtrack trajectory",
+    )
+    parser.add_argument(
         "--openai-base-url", "--base-url", default=os.environ.get("OPENAI_BASE_URL"),
         help="Teacher API base URL (env: OPENAI_BASE_URL)",
     )
@@ -844,7 +979,10 @@ def main() -> None:
             anchors_path=args.anchors, reference_reports_path=args.reference_reports,
             enable_reference_fallback=args.enable_reference_fallback, max_attempts=args.max_attempts,
             max_turns=args.max_turns, max_crop_side=args.max_crop_side, workers=args.workers,
-            tool_mode=args.tool_mode, limit=args.limit,
+            tool_mode=args.tool_mode, image_history=args.image_history,
+            reasoning_effort=args.reasoning_effort,
+            stop_on_first_correct=not args.prefer_deep_or_backtrack,
+            limit=args.limit,
             save_failed_attempts=not args.no_save_failed_attempts,
         )
     print(json.dumps({key: value for key, value in report.items() if key != "slides"}, indent=2))

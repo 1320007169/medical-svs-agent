@@ -654,3 +654,85 @@ def test_failed_attempt_diagnostics_and_html_review(tmp_path, pipeline):
     rendered = review_html.read_text(encoding="utf-8")
     assert "Answer NSCLC_NOS · Ground truth LUAD" in rendered
     assert "Answer NO_ANSWER · Ground truth LUAD" in rendered
+
+
+def test_turn_budget_usage_details_stop_on_first_correct_and_image_history(tmp_path, pipeline):
+    source = tmp_path / "slides"
+    _slide(source, "TCGA-AA-0001-01Z-00-DX1", "LUAD")
+    opener = lambda _: FakeTCGASlide((1, 4, 16), 40)
+    cache = tmp_path / "cache"
+    pipeline.prepare(source, cache, val_fraction=0, test_fraction=0, opener=opener)
+    manifest = cache / "manifest.json"
+
+    # Custom client returning cached_tokens and reasoning_tokens in usage details.
+    responses = iter([
+        _call("Inspect denser field.", "openslide_crop", 1, [100, 100, 300, 300]),
+        _call("Inspect high-power detail.", "openslide_crop", 0, [140, 140, 220, 220]),
+        _answer("LUAD"),
+    ])
+    requests: list[dict] = []
+
+    def complete(**kwargs):
+        # Deep-copy messages so later in-place compaction does not alter captured snapshots.
+        requests.append({**kwargs, "messages": json.loads(json.dumps(kwargs["messages"]))})
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=next(responses))],
+            usage=SimpleNamespace(
+                prompt_tokens=1000,
+                completion_tokens=200,
+                total_tokens=1200,
+                prompt_tokens_details=SimpleNamespace(cached_tokens=800),
+                completion_tokens_details=SimpleNamespace(reasoning_tokens=150),
+            ),
+        )
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
+    run_dir = tmp_path / "budget_run"
+    summary = pipeline.synthesize(
+        manifest, run_dir, client=client, model="gpt-6-astra", opener=opener,
+        max_attempts=3, max_turns=3, workers=1, tool_mode="text",
+        image_history="latest_only", reasoning_effort="high", stop_on_first_correct=True,
+    )
+    assert summary["completed"] == 1
+    assert len(requests) == 3  # stopped on attempt 1, did not burn attempt 2/3
+    assert all(req["reasoning_effort"] == "high" for req in requests)
+
+    # Turn 1 gets turn budget; turn 2 gets 2-turn budget warning; turn 3 gets final-turn directive.
+    assert "Turn 1/3 (3 turns left)." in requests[0]["messages"][1]["content"][0]["text"]
+    assert "Budget warning: turn 2/3 (2 turns left)." in requests[1]["messages"][-1]["content"][0]["text"]
+    assert "Final turn (3/3): do not call any tool" in requests[2]["messages"][-1]["content"][0]["text"]
+
+    # In latest_only mode, by turn 3 the overview is downgraded to detail=low, the earlier crop is omitted,
+    # and the latest crop remains detail=high.
+    turn3_messages = requests[2]["messages"]
+    assert turn3_messages[1]["content"][1]["image_url"]["detail"] == "low"
+    assert any("Previous crop image omitted" in str(item) for item in turn3_messages[3]["content"])
+    assert turn3_messages[-1]["content"][1]["image_url"]["detail"] == "high"
+
+    # Detailed usage totals and cache hit rate are recorded.
+    assert summary["usage_totals"] == {
+        "requests": 3,
+        "prompt_tokens": 3000,
+        "cached_tokens": 2400,
+        "completion_tokens": 600,
+        "reasoning_tokens": 450,
+        "total_tokens": 3600,
+        "cache_hit_rate": 0.8,
+    }
+    # Budget hints must not leak into saved trajectory or exported SFT data.
+    saved = (run_dir / "trajectories" / "TCGA-AA-0001-01Z-00-DX1" / "trajectory_with_returns.json").read_text("utf-8")
+    assert "Final turn" not in saved and "Budget warning" not in saved
+
+    # Verify stop_on_first_correct stops even on a level-1 answer without return_level.
+    level1_client, level1_requests = _client([
+        _call("Inspect level 1 field.", "openslide_crop", 1, [100, 100, 300, 300]),
+        _answer("LUAD"),
+    ])
+    l1_run = tmp_path / "l1_stop_run"
+    l1_summary = pipeline.synthesize(
+        manifest, l1_run, client=level1_client, model="gpt-6-astra", opener=opener,
+        max_attempts=3, max_turns=5, workers=1, tool_mode="text", stop_on_first_correct=True,
+    )
+    assert l1_summary["completed"] == 1
+    assert l1_summary["slides"][0]["attempts"] == 1
+    assert len(level1_requests) == 2
